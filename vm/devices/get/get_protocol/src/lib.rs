@@ -120,7 +120,7 @@ open_enum! {
         VTL_CRASH                          = 8,
         TRIPLE_FAULT                       = 9,
         REGISTER_STATS_PAGE                = 10,
-        PROCESS_EFI_DIAGNOSTICS             = 11,
+        PROCESS_EFI_DIAGNOSTICS            = 11,
         SET_VM_REFERENCE_TIME_BIAS         = 12,
         IPMI_SEL                           = 13,
     }

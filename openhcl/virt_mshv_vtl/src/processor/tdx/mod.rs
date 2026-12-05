@@ -3777,6 +3777,7 @@ impl UhHypercallHandler<'_, '_, TdxBacked> {
             hv1_hypercall::HvVtlCall,
             hv1_hypercall::HvVtlReturn,
             hv1_hypercall::HvModifyVtlProtectionMask,
+            hv1_hypercall::HvRestorePartitionTime,
             hv1_hypercall::HvX64TranslateVirtualAddress,
             hv1_hypercall::HvSendSyntheticClusterIpi,
             hv1_hypercall::HvSendSyntheticClusterIpiEx,

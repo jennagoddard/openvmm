@@ -120,6 +120,7 @@ use pal_async::DefaultDriver;
 use pal_async::DefaultPool;
 use pal_async::local::LocalDriver;
 use pal_async::task::Spawn;
+use pal_async::timer::PolledTimer;
 use parking_lot::Mutex;
 use scsi_core::ResolveScsiDeviceHandleParams;
 use scsidisk::atapi_scsi::AtapiScsiDisk;
@@ -1582,8 +1583,14 @@ async fn new_underhill_vm(
     // earlier notifications until registration is processed. The callback only
     // latches a bounded wakeup; no hardware or VMGS I/O runs on the GET loop.
     let migration_notification = Arc::new(crate::hardware_reseal::MigrationNotification::default());
+    let reference_time_notification =
+        Arc::new(crate::hardware_reseal::MigrationNotification::default());
     let notification = migration_notification.clone();
-    get_client.set_post_live_migration_callback(Box::new(move || notification.notify()));
+    let time_notification = reference_time_notification.clone();
+    get_client.set_post_live_migration_callback(Box::new(move || {
+        notification.notify();
+        time_notification.notify();
+    }));
 
     if let Ok(kernel_boot_time) = std::env::var("KERNEL_BOOT_TIME") {
         if let Ok(kernel_boot_time_ns) = kernel_boot_time.parse::<u64>() {
@@ -2507,11 +2514,6 @@ async fn new_underhill_vm(
                 allocation_visibility: AllocationVisibility::Private,
                 persistent_allocations: false,
             })?,
-            notify_reference_time_bias: matches!(isolation, virt::IsolationType::Tdx).then(|| {
-                let get_client: GuestEmulationTransportClient = get_client.clone();
-                Arc::new(move |bias| block_on(get_client.set_vm_reference_time_bias(bias)))
-                    as Arc<dyn Fn(u64) + Send + Sync>
-            }),
         })
     } else {
         None
@@ -2540,6 +2542,40 @@ async fn new_underhill_vm(
         .context("failed to create partition")?;
 
     let partition = Arc::new(partition);
+
+    let reference_time_bias_task = if isolation == virt::IsolationType::Tdx {
+        // Publish before starting VTL0, which can connect its TimeSync IC.
+        let bias = partition
+            .vm_reference_time_bias()
+            .context("failed to sample initial VM reference time bias")?;
+        get_client.set_vm_reference_time_bias(bias).await;
+
+        let partition = partition.clone();
+        let get_client = get_client.clone();
+        let mut timer = PolledTimer::new(tp.driver(0));
+        Some(tp.spawn("reference_time_bias", async move {
+            loop {
+                reference_time_notification.wait().await;
+                loop {
+                    match partition.vm_reference_time_bias() {
+                        Ok(bias) => {
+                            get_client.set_vm_reference_time_bias(bias).await;
+                            break;
+                        }
+                        Err(error) => {
+                            tracelimit::error_ratelimited!(
+                                error = &error as &dyn std::error::Error,
+                                "failed to sample post-migration VM reference time bias"
+                            );
+                        }
+                    }
+                    timer.sleep(Duration::from_secs(1)).await;
+                }
+            }
+        }))
+    } else {
+        None
+    };
 
     // By default, scale the max QD by the number of VPs to save memory
     // on smaller VMs, up to a QD of 256.
@@ -2979,7 +3015,7 @@ async fn new_underhill_vm(
     get_client.set_debug_interrupt_callback(Box::new(debug_interrupt_callback));
 
     let hardware_reseal = if hardware_reseal_enabled {
-        let timer = pal_async::timer::PolledTimer::new(tp.driver(0));
+        let timer = PolledTimer::new(tp.driver(0));
         let vmgs = vmgs_client
             .as_ref()
             .expect("resealing requires VMGS")
@@ -4170,6 +4206,7 @@ async fn new_underhill_vm(
 
         pending_host_mmios,
         _periodic_telemetry_task: periodic_telemetry_task,
+        _reference_time_bias_task: reference_time_bias_task,
         nvme_keep_alive: env_cfg.nvme_keep_alive,
         mana_keep_alive: env_cfg.mana_keep_alive,
         test_configuration: env_cfg.test_configuration,

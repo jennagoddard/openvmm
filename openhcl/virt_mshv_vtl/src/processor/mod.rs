@@ -36,7 +36,6 @@ cfg_select! {
 use super::Error;
 use super::UhPartitionInner;
 use super::UhVpInner;
-use super::reference_time_bias;
 use crate::ExitActivity;
 use crate::GuestVtl;
 use crate::TlbFlushLockAccess;
@@ -79,7 +78,6 @@ use virt::VpIndex;
 use virt::io::CpuIo;
 use virt::vp::AccessVpState;
 use vm_topology::processor::TargetVpInfo;
-use vmcore::reference_time::GetReferenceTime;
 use vmcore::vmtime::VmTimeAccess;
 
 /// An object to run lower VTLs and to access processor state.
@@ -1411,9 +1409,6 @@ impl<B: Backing> hv1_hypercall::RestorePartitionTime for UhHypercallHandler<'_, 
             return Err(HvError::InvalidParameter);
         }
 
-        let cvm_state = self.vp.partition.backing_shared.cvm_state();
-        let previous_reference_time = cvm_state.map(|state| state.reference_time.now().ref_time);
-
         if let Err(e) = self.vp.partition.hcl.restore_partition_time(
             tsc_sequence,
             reference_time_in_100_ns,
@@ -1424,25 +1419,6 @@ impl<B: Backing> hv1_hypercall::RestorePartitionTime for UhHypercallHandler<'_, 
                 "failed to restore partition time"
             );
             return Err(HvError::InvalidParameter);
-        }
-        if let (Some(cvm_state), Some(previous_reference_time)) =
-            (cvm_state, previous_reference_time)
-        {
-            let hypervisor_reference_time = self.vp.partition.hcl.reference_time();
-            let local_bias = cvm_state.reference_time.restore(previous_reference_time);
-            cvm_state.hv.update_reference_tsc_offset(local_bias as i64);
-            let hypervisor_reference_time = match hypervisor_reference_time {
-                Ok(reference_time) => reference_time,
-                Err(e) => {
-                    tracelimit::error_ratelimited!(
-                        error = &e as &dyn std::error::Error,
-                        "failed to query post-restore hypervisor reference time"
-                    );
-                    return Err(HvError::InvalidParameter);
-                }
-            };
-            let host_bias = reference_time_bias(previous_reference_time, hypervisor_reference_time);
-            cvm_state.reference_time.notify_bias(host_bias);
         }
         Ok(())
     }

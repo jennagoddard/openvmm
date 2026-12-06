@@ -206,6 +206,7 @@ pub(crate) struct LoadedVm {
     pub control_send: Arc<Mutex<Option<mesh::Sender<ControlRequest>>>>,
 
     pub _periodic_telemetry_task: Task<()>,
+    pub _reference_time_bias_task: Option<Task<()>>,
 
     pub pending_host_mmios: Option<Arc<AtomicUsize>>,
     pub nvme_keep_alive: KeepAliveConfig,

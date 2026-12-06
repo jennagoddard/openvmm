@@ -518,9 +518,6 @@ struct UhCvmPartitionState {
     lapic: VtlArray<LocalApicSet, 2>,
     /// The emulated hypervisor state.
     hv: GlobalHv<2>,
-    /// The reference time source used by the emulated hypervisor.
-    #[inspect(skip)]
-    reference_time: Arc<TscReferenceTimeSource>,
     /// Guest VSM state.
     guest_vsm: RwLock<GuestVsmState<CvmVtl1State>>,
     /// Whether the partition has the access vsm privilege.
@@ -644,48 +641,19 @@ impl CvmVtl1State {
 #[cfg_attr(guest_arch = "aarch64", expect(dead_code))]
 struct TscReferenceTimeSource {
     tsc_scale: u64,
-    bias: AtomicU64,
-    notify_bias: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 impl TscReferenceTimeSource {
-    fn new(tsc_frequency: u64, notify_bias: Option<Arc<dyn Fn(u64) + Send + Sync>>) -> Self {
+    fn new(tsc_frequency: u64) -> Self {
         TscReferenceTimeSource {
             tsc_scale: (((10_000_000_u128) << 64) / tsc_frequency as u128) as u64,
-            bias: AtomicU64::new(0),
-            notify_bias,
-        }
-    }
-
-    fn scaled_tsc(&self, tsc: u64) -> u64 {
-        self.tsc_scale.carrying_mul(tsc, 0).1
-    }
-
-    fn restore_at(&self, previous_reference_time: u64, current_tsc: u64) -> u64 {
-        let bias = reference_time_bias(previous_reference_time, self.scaled_tsc(current_tsc));
-        self.bias.store(bias, Ordering::Relaxed);
-        bias
-    }
-
-    fn restore(&self, previous_reference_time: u64) -> u64 {
-        #[cfg(guest_arch = "x86_64")]
-        {
-            self.restore_at(previous_reference_time, safe_intrinsics::rdtsc())
-        }
-
-        #[cfg(guest_arch = "aarch64")]
-        unreachable!("RestorePartitionTime is only available on x86_64");
-    }
-
-    fn notify_bias(&self, bias: u64) {
-        if let Some(notify_bias) = &self.notify_bias {
-            notify_bias(bias);
         }
     }
 }
 
-fn reference_time_bias(previous_reference_time: u64, current_reference_time: u64) -> u64 {
-    previous_reference_time.wrapping_sub(current_reference_time)
+fn reference_time_bias(guest_before: u64, host: u64, guest_after: u64) -> u64 {
+    let guest = guest_before.wrapping_add(guest_after.wrapping_sub(guest_before) / 2);
+    guest.wrapping_sub(host)
 }
 
 /// A time implementation based on TSC.
@@ -694,9 +662,7 @@ impl GetReferenceTime for TscReferenceTimeSource {
         cfg_select! {
             guest_arch = "x86_64" => {{
                 let tsc = safe_intrinsics::rdtsc();
-                let ref_time = self
-                    .scaled_tsc(tsc)
-                    .wrapping_add(self.bias.load(Ordering::Relaxed));
+                let ref_time = self.tsc_scale.carrying_mul(tsc, 0).1;
                 ReferenceTimeResult {
                     ref_time,
                     system_time: None,
@@ -952,6 +918,16 @@ impl UhPartition {
                 .reference_time()
                 .expect("should not fail to get the reference time")
         }
+    }
+
+    /// Samples the additive bias translating host reference time into guest
+    /// reference time, in 100ns units, without changing either clock.
+    pub fn vm_reference_time_bias(&self) -> Result<u64, hcl::ioctl::register::GetRegError> {
+        let guest_before = self.reference_time();
+        let host = self.inner.hcl.reference_time()?;
+        let guest_after = self.reference_time();
+        // Bracket the host read to account for the time spent sampling it.
+        Ok(reference_time_bias(guest_before, host, guest_after))
     }
 }
 
@@ -1606,8 +1582,6 @@ pub struct CvmLateParams {
     pub shared_dma_client: Arc<dyn DmaClient>,
     /// Allocator for private visibility pages.
     pub private_dma_client: Arc<dyn DmaClient>,
-    /// Callback invoked when the VM reference time bias is known or changes.
-    pub notify_reference_time_bias: Option<Arc<dyn Fn(u64) + Send + Sync>>,
 }
 
 /// Represents a GPN that is either in guest memory or was allocated by dma_client.
@@ -2433,12 +2407,7 @@ impl UhProtoPartition<'_> {
         });
 
         let tsc_frequency = get_tsc_frequency(params.isolation)?;
-        let reference_time = Arc::new(TscReferenceTimeSource::new(
-            tsc_frequency,
-            late_params.notify_reference_time_bias,
-        ));
-        let ref_time =
-            ReferenceTimeSource::from(reference_time.clone() as Arc<dyn GetReferenceTime>);
+        let ref_time = ReferenceTimeSource::new(TscReferenceTimeSource::new(tsc_frequency));
 
         // If we're emulating the APIC, then we also must emulate the hypervisor
         // enlightenments, since the hypervisor can't support enlightenments
@@ -2464,7 +2433,6 @@ impl UhProtoPartition<'_> {
             #[cfg(guest_arch = "x86_64")]
             lapic,
             hv,
-            reference_time,
             guest_vsm: RwLock::new(GuestVsmState::from_availability(guest_vsm_available)),
             access_vsm_privilege: guest_vsm_available,
             shared_dma_client: late_params.shared_dma_client,
@@ -2807,31 +2775,28 @@ fn validate_vtl_gpa_flags(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use test_with_tracing::test;
 
     #[test]
-    fn tsc_reference_time_source_reports_bias_changes() {
-        let notifications = Arc::new(Mutex::new(Vec::new()));
-        let notify_bias = {
-            let notifications = notifications.clone();
-            Arc::new(move |bias| notifications.lock().push(bias)) as Arc<dyn Fn(u64) + Send + Sync>
-        };
-        let time_source = TscReferenceTimeSource::new(20_000_000, Some(notify_bias));
-        assert!(notifications.lock().is_empty());
+    fn reference_time_bias_translates_the_current_host_clock() {
+        // The guest clock stays continuous; migration changes the host clock.
+        let source_bias = reference_time_bias(100, 80, 104);
+        assert_eq!(source_bias, 22);
+        assert_eq!(80_u64.wrapping_add(source_bias), 102);
 
-        let negative_bias = time_source.restore_at(100, 300);
-        assert_eq!(negative_bias as i64, -50);
-        let host_bias = reference_time_bias(100, 75);
-        assert_eq!(host_bias, 25);
-        time_source.notify_bias(host_bias);
+        let destination_bias = reference_time_bias(110, 150, 114);
+        assert_eq!(destination_bias as i64, -38);
+        assert_eq!(150_u64.wrapping_add(destination_bias), 112);
+    }
 
-        assert_eq!(time_source.restore_at(100, 200), 0);
-        time_source.notify_bias(0);
+    #[test]
+    fn reference_time_bias_handles_reference_clock_wraparound() {
+        let bias = reference_time_bias(u64::MAX - 1, 10, 2);
+        assert_eq!(10_u64.wrapping_add(bias), 0);
+    }
 
-        let positive_bias = time_source.restore_at(125, 200);
-        assert_eq!(positive_bias, 25);
-        time_source.notify_bias(positive_bias);
-
-        assert_eq!(time_source.bias.load(Ordering::Relaxed), positive_bias);
-        assert_eq!(*notifications.lock(), vec![host_bias, 0, positive_bias]);
+    #[test]
+    fn reference_time_bias_is_zero_for_aligned_clocks() {
+        assert_eq!(reference_time_bias(100, 102, 104), 0);
     }
 }

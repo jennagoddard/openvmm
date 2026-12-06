@@ -6,6 +6,7 @@ use disk_hook::Disk;
 use disk_hook::DiskError;
 use disk_hook::DiskOperation;
 use disk_hook::HookDisk;
+use futures::FutureExt;
 use mesh::rpc::RpcSend;
 use openhcl_attestation_protocol::igvm_attest::get::runtime_claims::AttestationTpmVersion;
 use openhcl_attestation_protocol::igvm_attest::get::runtime_claims::HardwareSealingPolicy;
@@ -196,6 +197,25 @@ fn notification_latches_coalesces_and_registers_the_latest_waker() {
     assert!(!notification.take(&second_cx));
     notification.notify();
     assert_eq!(second.0.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn notification_wait_preserves_events_during_async_work() {
+    let notification = MigrationNotification::default();
+    notification.notify();
+    assert!(notification.wait().now_or_never().is_some());
+
+    let mut next = std::pin::pin!(notification.wait());
+    assert!(next.as_mut().now_or_never().is_none());
+    notification.notify();
+    assert!(next.as_mut().now_or_never().is_some());
+
+    // A notification during publication must cause another refresh.
+    notification.notify();
+    notification.notify();
+    assert!(notification.wait().now_or_never().is_some());
+    let mut idle = std::pin::pin!(notification.wait());
+    assert!(idle.as_mut().now_or_never().is_none());
 }
 
 #[test]

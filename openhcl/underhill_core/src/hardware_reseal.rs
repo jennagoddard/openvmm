@@ -99,6 +99,17 @@ impl MigrationNotification {
         self.waker.wake();
     }
 
+    pub async fn wait(&self) {
+        poll_fn(|cx| {
+            if self.take(cx) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
     fn take(&self, cx: &Context<'_>) -> bool {
         self.waker.register(cx.waker());
         self.pending.swap(false, Ordering::AcqRel)
